@@ -40,8 +40,12 @@ export function sky(
 
 export function streak(
   seq: number, tick: number, event = "arc", azimuth = 359, pixels = 40, elevation = 30,
+  part?: number,
 ): CaptureRecord {
-  return { type: "streak", seq, tick, event, azimuth, elevation, pixels, magnitude: 1.4 };
+  const base = {
+    type: "streak" as const, seq, tick, event, azimuth, elevation, pixels, magnitude: 1.4,
+  };
+  return part === undefined ? base : { ...base, part };
 }
 
 export function close(seq: number, tick = 10000): CaptureRecord {

@@ -2,6 +2,7 @@ import type { Capture, Entry, Evidence } from "./ingest.js";
 import { captureEntries } from "./ingest.js";
 import { buildClock, insideWindow, mapTick, type ClockMap, type ClockLookup } from "./clock.js";
 import type { CaptureEntry, NightPlan, Station } from "./schema.js";
+import { assembleTracks, type ObservationTrack } from "./tracks.js";
 
 export type Disposition =
   | "eligible"
@@ -17,7 +18,10 @@ export type Disposition =
   | "clouded"
   | "faint_trace"
   | "event_repeat"
-  | "event_conflict";
+  | "event_conflict"
+  | "broken_chain"
+  | "direction_break"
+  | "ambiguous_join";
 
 type Sky = Extract<CaptureEntry, { type: "sky" }>;
 type Streak = Extract<CaptureEntry, { type: "streak" }>;
@@ -27,7 +31,10 @@ export interface Sighting {
   station: string;
   region: string;
   event: string;
+  tickSeq: number;
   tick: number;
+  /** Segment number within one camera-split track; null for the legacy single-point records. */
+  part: number | null;
   azimuth: number;
   elevation: number;
   pixels: number;
@@ -87,9 +94,17 @@ class SkyLookup {
 }
 
 function streakValue(record: Streak): string {
-  return JSON.stringify([record.tick, record.azimuth, record.elevation, record.pixels, record.magnitude]);
+  return JSON.stringify([
+    record.tick, record.azimuth, record.elevation, record.pixels, record.magnitude, record.part ?? null,
+  ]);
 }
 
+/**
+ * Legacy single-point cameras repeat a whole event; the split-track cameras
+ * re-send one numbered part. Records sharing an event and a part number are a
+ * harmless re-delivery only when the whole reading is identical. A differing
+ * reading, or mixing legacy records with numbered parts, quarantines the event.
+ */
 function repeatedSightings(capture: Capture): Map<number, "event_repeat" | "event_conflict"> {
   const marks = new Map<number, "event_repeat" | "event_conflict">();
   const events = new Map<string, Entry<Streak>[]>();
@@ -102,18 +117,44 @@ function repeatedSightings(capture: Capture): Map<number, "event_repeat" | "even
     if (group.length < 2) {
       continue;
     }
-    const value = streakValue(group[0].record);
-    if (group.some(entry => streakValue(entry.record) !== value)) {
-      for (const entry of group) {
-        marks.set(entry.record.seq, "event_conflict");
-      }
-    } else {
+    if (new Set(group.map(entry => streakValue(entry.record))).size === 1) {
       for (const entry of group.slice(1)) {
         marks.set(entry.record.seq, "event_repeat");
+      }
+      continue;
+    }
+    const byPart = new Map<number | null, Entry<Streak>[]>();
+    for (const entry of group) {
+      const key = entry.record.part ?? null;
+      const rows = byPart.get(key) ?? [];
+      rows.push(entry);
+      byPart.set(key, rows);
+    }
+    const mixed = byPart.has(null) && [...byPart.keys()].some(part => part !== null);
+    let conflict = mixed;
+    for (const rows of byPart.values()) {
+      if (rows.length < 2) {
+        continue;
+      }
+      if (new Set(rows.map(streakValueOf)).size === 1) {
+        for (const entry of rows.slice(1)) {
+          marks.set(entry.record.seq, "event_repeat");
+        }
+      } else {
+        conflict = true;
+      }
+    }
+    if (conflict) {
+      for (const entry of group) {
+        marks.set(entry.record.seq, "event_conflict");
       }
     }
   }
   return marks;
+}
+
+function streakValueOf(entry: Entry<Streak>): string {
+  return streakValue(entry.record);
 }
 
 function disposition(
@@ -152,6 +193,7 @@ export interface Screening {
   station: string;
   clock: ClockMap;
   sightings: Sighting[];
+  tracks: ObservationTrack[];
 }
 
 export function screen(capture: Capture, station: Station, plan: NightPlan): Screening {
@@ -169,7 +211,9 @@ export function screen(capture: Capture, station: Station, plan: NightPlan): Scr
       station: station.id,
       region: station.region,
       event: record.event,
+      tickSeq: record.seq,
       tick: record.tick,
+      part: record.part ?? null,
       azimuth: record.azimuth,
       elevation: record.elevation,
       pixels: record.pixels,
@@ -179,5 +223,8 @@ export function screen(capture: Capture, station: Station, plan: NightPlan): Scr
       evidence: { streak: evidence, sky: coverage.candidates.map(sky => sky.evidence) },
     };
   });
-  return { station: station.id, clock, sightings };
+  const streakSeqs = captureEntries(capture, "streak").map(entry => entry.record.seq);
+  const lastStreakSeq = streakSeqs.length ? streakSeqs[streakSeqs.length - 1] : null;
+  const tracks = assembleTracks(sightings, station, plan, capture.complete, lastStreakSeq);
+  return { station: station.id, clock, sightings, tracks };
 }

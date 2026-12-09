@@ -25,7 +25,7 @@ export type CaptureRecord =
   | { type: "open"; station: string; night: string; device: string }
   | { type: "sync"; seq: number; tick: number; utcMs: number; errorMs: number }
   | { type: "sky"; seq: number; tick: number; endTick: number; cloud: number; shutter: "open" | "closed" }
-  | { type: "streak"; seq: number; tick: number; event: string; azimuth: number; elevation: number; pixels: number; magnitude: number }
+  | { type: "streak"; seq: number; tick: number; event: string; azimuth: number; elevation: number; pixels: number; magnitude: number; part?: number }
   | { type: "close"; seq: number; tick: number };
 
 export type CaptureEntry = Exclude<CaptureRecord, { type: "open" }>;
@@ -168,7 +168,7 @@ export function parseRecord(kind: number, value: unknown): CaptureRecord {
         shutter: oneOf<"open" | "closed">(row.shutter, ["open", "closed"], "shutter"),
       };
     case "streak":
-      fields(row, ["type", "seq", "tick", "event", "azimuth", "elevation", "pixels", "magnitude"], type);
+      fields(row, ["type", "seq", "tick", "event", "azimuth", "elevation", "pixels", "magnitude", "part"], type);
       return {
         type, seq, tick,
         event: label(row.event, "event"),
@@ -176,6 +176,7 @@ export function parseRecord(kind: number, value: unknown): CaptureRecord {
         elevation: finite(row.elevation, "elevation", -10, 90),
         pixels: integer(row.pixels, "pixels", 1, 100_000),
         magnitude: finite(row.magnitude, "magnitude", -40, 40),
+        ...(row.part === undefined ? {} : { part: integer(row.part, "part", 1, 100_000) }),
       };
     case "close":
       fields(row, ["type", "seq", "tick"], type);

@@ -1,9 +1,18 @@
 import { sha256 } from "../wire/frames.js";
-import type { ClockLookup } from "../station/clock.js";
-import type { Sighting } from "../station/eligibility.js";
+import type { ObservationTrack } from "../station/tracks.js";
 import type { NightPlan } from "../station/schema.js";
+import { directionAngle } from "./direction.js";
 
-export type Eligible = Sighting & { clock: Extract<ClockLookup, { status: "calibrated" }> };
+export type Eligible = ObservationTrack & { envelope: NonNullable<ObservationTrack["envelope"]> };
+
+export interface SegmentPair {
+  left: string;
+  right: string;
+  centerGapMs: number;
+  upperGapMs: number;
+  angleDeg: number;
+  certainty: "within_limits" | "time_uncertain";
+}
 
 export interface CandidateLink {
   left: string;
@@ -12,6 +21,7 @@ export interface CandidateLink {
   upperGapMs: number;
   angleDeg: number;
   certainty: "within_limits" | "time_uncertain";
+  pairs: SegmentPair[];
 }
 
 export interface Coincidence {
@@ -25,40 +35,66 @@ export interface Coincidence {
   links: CandidateLink[];
 }
 
-const DEGREES = 180 / Math.PI;
 const MAX_WINDOW_PAIRS = 1_000_000;
 
-export function positionAngle(a: Sighting, b: Sighting): number {
-  const aEl = a.elevation / DEGREES;
-  const bEl = b.elevation / DEGREES;
-  const azDiff = (a.azimuth - b.azimuth) / DEGREES;
-  const elDiff = aEl - bEl;
-  const haversine = Math.sin(elDiff / 2) ** 2
-    + Math.cos(aEl) * Math.cos(bEl) * Math.sin(azDiff / 2) ** 2;
-  return 2 * Math.asin(Math.sqrt(Math.max(0, Math.min(1, haversine)))) * DEGREES;
+export function positionAngle(a: { azimuth: number; elevation: number }, b: { azimuth: number; elevation: number }): number {
+  return directionAngle(a.azimuth, a.elevation, b.azimuth, b.elevation);
 }
 
+/**
+ * A station only corroborates what it actually saw: links are built from
+ * segment pairs whose calibrated time bands can coincide and whose line of
+ * sight agrees. Two tracks whose whole-track middle directions merely look
+ * similar, without any time-synchronised segment pair, never connect here.
+ */
 function link(a: Eligible, b: Eligible, plan: NightPlan): CandidateLink | undefined {
   if (a.station === b.station || a.region !== b.region) {
     return;
   }
-  const lowGap = Math.max(a.clock.lowerMs - b.clock.upperMs, b.clock.lowerMs - a.clock.upperMs, 0);
-  const angle = positionAngle(a, b);
-  if (lowGap > plan.maxPairGapMs || angle > plan.maxAngleDeg) {
+  const pairs: SegmentPair[] = [];
+  for (const leftSegment of a.segments) {
+    for (const rightSegment of b.segments) {
+      if (leftSegment.clock.status !== "calibrated" || rightSegment.clock.status !== "calibrated") {
+        continue;
+      }
+      const leftClock = leftSegment.clock;
+      const rightClock = rightSegment.clock;
+      const lowGap = Math.max(
+        leftClock.lowerMs - rightClock.upperMs,
+        rightClock.lowerMs - leftClock.upperMs,
+        0,
+      );
+      const angle = directionAngle(leftSegment.azimuth, leftSegment.elevation, rightSegment.azimuth, rightSegment.elevation);
+      if (lowGap > plan.maxPairGapMs || angle > plan.maxAngleDeg) {
+        continue;
+      }
+      const upperGapMs = Math.max(
+        Math.abs(leftClock.lowerMs - rightClock.upperMs),
+        Math.abs(leftClock.upperMs - rightClock.lowerMs),
+      );
+      pairs.push({
+        left: leftSegment.id,
+        right: rightSegment.id,
+        centerGapMs: Math.abs(leftClock.centerMs - rightClock.centerMs),
+        upperGapMs,
+        angleDeg: Number(angle.toFixed(6)),
+        certainty: upperGapMs > plan.maxPairGapMs ? "time_uncertain" : "within_limits",
+      });
+    }
+  }
+  if (pairs.length === 0) {
     return;
   }
-  const upperGapMs = Math.max(
-    Math.abs(a.clock.lowerMs - b.clock.upperMs),
-    Math.abs(a.clock.upperMs - b.clock.lowerMs),
-  );
+  pairs.sort((x, y) => x.left.localeCompare(y.left, "en") || x.right.localeCompare(y.right, "en"));
   const [left, right] = [a.id, b.id].sort();
   return {
     left,
     right,
-    centerGapMs: Math.abs(a.clock.centerMs - b.clock.centerMs),
-    upperGapMs,
-    angleDeg: Number(angle.toFixed(6)),
-    certainty: upperGapMs > plan.maxPairGapMs ? "time_uncertain" : "within_limits",
+    centerGapMs: Math.min(...pairs.map(pair => pair.centerGapMs)),
+    upperGapMs: Math.max(...pairs.map(pair => pair.upperGapMs)),
+    angleDeg: Number(Math.min(...pairs.map(pair => pair.angleDeg)).toFixed(6)),
+    certainty: pairs.some(pair => pair.certainty === "time_uncertain") ? "time_uncertain" : "within_limits",
+    pairs,
   };
 }
 
@@ -116,8 +152,8 @@ function buildGroup(members: Eligible[], edges: CandidateLink[]): Coincidence {
   const ids = members.map(member => member.id).sort();
   const stations = [...new Set(members.map(member => member.station))].sort();
   const ordered = edges.sort((a, b) => a.left.localeCompare(b.left, "en") || a.right.localeCompare(b.right, "en"));
-  const fromMs = members.reduce((min, item) => Math.min(min, item.clock.lowerMs), Infinity);
-  const throughMs = members.reduce((max, item) => Math.max(max, item.clock.upperMs), -Infinity);
+  const fromMs = members.reduce((min, item) => Math.min(min, item.envelope.lowerMs), Infinity);
+  const throughMs = members.reduce((max, item) => Math.max(max, item.envelope.upperMs), -Infinity);
   return {
     id: "sky-" + sha256(JSON.stringify(ids)).slice(0, 20),
     ...state(members, stations, ordered),
@@ -129,9 +165,9 @@ function buildGroup(members: Eligible[], edges: CandidateLink[]): Coincidence {
   };
 }
 
-export function reconcile(sightings: Sighting[], plan: NightPlan): Coincidence[] {
-  const eligible = sightings.filter((s): s is Eligible => s.state === "eligible" && s.clock.status === "calibrated");
-  eligible.sort((a, b) => a.clock.lowerMs - b.clock.lowerMs || a.id.localeCompare(b.id, "en"));
+export function reconcile(tracks: ObservationTrack[], plan: NightPlan): Coincidence[] {
+  const eligible = tracks.filter((t): t is Eligible => t.state === "eligible" && t.envelope !== null);
+  eligible.sort((a, b) => a.envelope.lowerMs - b.envelope.lowerMs || a.id.localeCompare(b.id, "en"));
 
   const groups = new Groups(eligible.length);
   const links: { index: number; value: CandidateLink }[] = [];
@@ -139,7 +175,7 @@ export function reconcile(sightings: Sighting[], plan: NightPlan): Coincidence[]
   for (const [i, entry] of eligible.entries()) {
     for (let j = i + 1; j < eligible.length; j++) {
       const other = eligible[j];
-      if (other.clock.lowerMs > entry.clock.upperMs + plan.maxPairGapMs) {
+      if (other.envelope.lowerMs > entry.envelope.upperMs + plan.maxPairGapMs) {
         break;
       }
       if (++inspected > MAX_WINDOW_PAIRS) {

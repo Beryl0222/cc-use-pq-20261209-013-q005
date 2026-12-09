@@ -145,8 +145,9 @@ test("explanations bind original frames by source and byte hash", async () => {
     const review = await loadNight(plan(), sources, 1);
     const why = explain(review, "Pine:3");
     assert.equal(why.group?.state, "isolated");
+    assert.equal(why.track.id, "Pine:3");
     assert.equal(why.evidence.length, 4);
-    const ref = why.sighting.evidence.streak;
+    const ref = why.track.segments[0].evidence.streak;
     assert.equal(await inspectEvidence(ref, sources), bytes.subarray(ref.span.from, ref.span.to).toString("hex"));
     assert.throws(() => explain(review, "Pine:17"), /not found/);
     await writeFile(path, Buffer.alloc(bytes.length, 32));
